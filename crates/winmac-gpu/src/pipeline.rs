@@ -268,7 +268,10 @@ impl Shader {
                                 && winmac_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
                     });
-                    if !keep && !metal::keep_glass_source(self) {
+                    if !keep
+                        && !metal::keep_glass_source(self)
+                        && !(self.stage == "pixel" && crate::mac_switches::sample_mask_x())
+                    {
                         *container = Vec::new();
                     }
                     done

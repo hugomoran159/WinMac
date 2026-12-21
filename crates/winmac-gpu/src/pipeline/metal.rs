@@ -75,10 +75,11 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
-    /// What a render pipeline is made of again for other target formats (`None` for compute).
-    variant_src: Option<VariantSource>,
-    /// Pipelines made for target formats other than the ones the title's pipeline names ([`MetalPipeline::handle_for`]).
-    variants: std::sync::Mutex<std::collections::HashMap<[u64; 8], Handle>>,
+    /// What a render pipeline is made of again for other target formats or `0x470` quad masks (`None` for compute).
+    variant_src: Option<Arc<VariantSource>>,
+    /// Pipelines made for other target formats or non-full `0x470` quad masks ([`MetalPipeline::handle_for`]).
+    /// A value of `0` marks an async `0x470` variant currently compiling on a background worker.
+    variants: Arc<std::sync::Mutex<std::collections::HashMap<([u64; 8], u8), Handle>>>,
     /// Emit a compute memory barrier immediately after dispatching this pipeline
     /// (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`, default off).
     pub(crate) barrier_after: bool,
@@ -89,10 +90,128 @@ struct VariantSource {
     containers: Vec<Vec<u8>>,
     /// The pixel program `WINMAC_GLASS_LIMIT` swapped in, tried first, as when the title's pipeline was made.
     glass: Option<Vec<u8>>,
+    /// The title's pixel shader (if any) and its serialized stage root signature,
+    /// used to build 2x2 quad-discard variants for `WINMAC_SAMPLE_MASK_X=1`.
+    ps: Option<Arc<Shader>>,
+    ps_root_sig: Vec<u8>,
+    /// When the pipeline used linked mesh/pixel translation (`translate_linked`),
+    /// the original mesh shader and its serialized root signature so `0x470`
+    /// quad-mask variants keep the pruned/merged mesh-to-pixel signature.
+    linked_ms: Option<Arc<Shader>>,
+    ms_root_sig: Vec<u8>,
     geometry: Option<Vec<u8>>,
     mesh: bool,
     targets: RenderTargets,
     inputs: Vec<VertexInput>,
+}
+
+/// Builds a `0x470` quad-mask render pipeline variant off the recording thread.
+fn build_quad_mask_variant(src: &VariantSource, colors: [u64; 8], quad_mask: u8, fallback: Handle) -> Handle {
+    let Some(m) = crate::metal::metal() else { return fallback };
+    let (linked_ms_bytes, masked_ps_bytes) = if let Some(ms) = &src.linked_ms {
+        let mut options = src
+            .ps
+            .as_ref()
+            .and_then(|p| p.options)
+            .unwrap_or_else(crate::shader_cache::runtime_options);
+        options.quad_mask = Some(quad_mask);
+        let (translated, _) = crate::shader_cache::host_linked(
+            &ms.full_hash,
+            src.ps.as_ref().map(|p| &p.full_hash),
+            options,
+            super::merge_mesh_rows(),
+            || {
+                let mesh_bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pixel_bytes = src
+                    .ps
+                    .as_ref()
+                    .map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                (mesh_bytes, pixel_bytes)
+            },
+        );
+        match translated {
+            Ok((ms_host, ps_host)) => {
+                let ms_c = with_root_signature(&ms_host.dxil, &src.ms_root_sig).ok();
+                let ps_c = match ps_host {
+                    Some(h) => with_root_signature(&h.dxil, &src.ps_root_sig).ok(),
+                    None => {
+                        let dxil = winmac_shader::emit::quad_mask_ps(quad_mask);
+                        with_root_signature(&dxil, &src.ps_root_sig).ok()
+                    }
+                };
+                (ms_c, ps_c)
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        let ps_c = match &src.ps {
+            Some(ps) => {
+                let mut options = ps.options.unwrap_or_else(crate::shader_cache::runtime_options);
+                options.quad_mask = Some(quad_mask);
+                let bytes = ps.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                super::translate("pixel", &bytes, Some(options))
+                    .0
+                    .ok()
+                    .and_then(|changed| with_root_signature(&changed.host.dxil, &src.ps_root_sig).ok())
+            }
+            None => {
+                let dxil = winmac_shader::emit::quad_mask_ps(quad_mask);
+                with_root_signature(&dxil, &src.ps_root_sig).ok()
+            }
+        };
+        (None, ps_c)
+    };
+    let Some(ps_bytes) = masked_ps_bytes.as_deref() else {
+        tracing::warn!(quad_mask, "metal: 0x470 quad-mask pixel shader variant refused");
+        return fallback;
+    };
+    let first = match (&src.geometry, linked_ms_bytes.as_deref()) {
+        (Some(gs), _) => Program::Geometry { vertex: &src.containers[0], geometry: gs },
+        (None, Some(ms_bytes)) => Program::Mesh(ms_bytes),
+        (None, None) if src.mesh => Program::Mesh(&src.containers[0]),
+        (None, None) => Program::Vertex(&src.containers[0]),
+    };
+    let targets = RenderTargets { colors, ..src.targets };
+    match m.render_pipeline(first, Some(ps_bytes), &targets, &src.inputs) {
+        Ok(p) => {
+            tracing::debug!(quad_mask, "metal: a pipeline made for 0x470 quad sample mask");
+            p.handle
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, quad_mask, "metal: a pipeline variant refused");
+            fallback
+        }
+    }
+}
+
+type QuadMaskJob = (
+    Arc<VariantSource>,
+    Arc<std::sync::Mutex<std::collections::HashMap<([u64; 8], u8), Handle>>>,
+    [u64; 8],
+    u8,
+    Handle,
+);
+
+fn enqueue_quad_mask_variant(job: QuadMaskJob) {
+    static TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<QuadMaskJob>>> =
+        std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<QuadMaskJob>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        for i in 0..2 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("winmac-mask-pso-{i}"))
+                .spawn(move || loop {
+                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((src, variants, colors, quad_mask, fallback)) = job else { break };
+                    let h = build_quad_mask_variant(&src, colors, quad_mask, fallback);
+                    variants.lock().unwrap_or_else(|e| e.into_inner()).insert((colors, quad_mask), h);
+                });
+        }
+        std::sync::Mutex::new(tx)
+    });
+    let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(job);
 }
 
 /// The colour formats a pipeline made for `wanted` is made again with to draw into attachments of `attached`
@@ -158,7 +277,11 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        let made: Vec<Handle> = self.variants.get_mut().map(|v| v.values().copied().collect()).unwrap_or_default();
+        let made: Vec<Handle> = self
+            .variants
+            .lock()
+            .map(|v| v.values().copied().filter(|&h| h != 0 && h != self.handle).collect())
+            .unwrap_or_default();
         for h in [self.handle, self.depth].into_iter().chain(made) {
             if h != 0 {
                 #[cfg(windows)]
@@ -357,16 +480,32 @@ impl MetalPipeline {
     /// the wrong encoding for the target, so what the target is read back as is noise. Made once for each set
     /// of formats. `WINMAC_METAL_RT_VARIANTS=0` keeps the title's pipeline.
     #[cfg(windows)]
-    pub(crate) fn handle_for(&self, attached: &[u64; 8]) -> Handle {
+    pub(crate) fn handle_for(&self, attached: &[u64; 8], quad_mask: u8) -> Handle {
         let Some(src) = &self.variant_src else { return self.handle };
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("WINMAC_METAL_RT_VARIANTS").map_or(true, |v| v != "0")) {
+        let quad_mask = quad_mask & 0xF;
+        let masked = quad_mask < 0xF;
+        static RT_VARIANTS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let retarget = if *RT_VARIANTS_ON.get_or_init(|| std::env::var("WINMAC_METAL_RT_VARIANTS").map_or(true, |v| v != "0")) {
+            retargeted(&src.targets.colors, attached)
+        } else {
+            None
+        };
+        if !masked && retarget.is_none() {
             return self.handle;
         }
-        let Some(want) = retargeted(&src.targets.colors, attached) else { return self.handle };
+        let colors = retarget.unwrap_or(src.targets.colors);
+        let key = (colors, quad_mask);
         let mut made = self.variants.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&h) = made.get(&want) {
-            return h;
+        if let Some(&h) = made.get(&key) {
+            return if h == 0 { self.handle } else { h };
+        }
+        if masked {
+            // Compile 0x470 quad-mask variants asynchronously so the recording
+            // thread never stalls; fall back to `self.handle` until ready.
+            made.insert(key, 0);
+            drop(made);
+            enqueue_quad_mask_variant((src.clone(), self.variants.clone(), colors, quad_mask, self.handle));
+            return self.handle;
         }
         let Some(m) = crate::metal::metal() else { return self.handle };
         let first = match &src.geometry {
@@ -375,7 +514,7 @@ impl MetalPipeline {
             None => Program::Vertex(&src.containers[0]),
         };
         let fragment = (src.containers.len() > 1).then(|| src.containers[1].as_slice());
-        let targets = RenderTargets { colors: want, ..src.targets };
+        let targets = RenderTargets { colors, ..src.targets };
         let made_again = match src.glass.as_deref() {
             Some(bytes) => m
                 .render_pipeline(first, Some(bytes), &targets, &src.inputs)
@@ -384,7 +523,7 @@ impl MetalPipeline {
         };
         let h = match made_again {
             Ok(p) => {
-                tracing::info!(from = ?src.targets.colors, to = ?want, "metal: a pipeline made again for the formats of the targets it draws into");
+                tracing::info!(from = ?src.targets.colors, to = ?colors, "metal: a pipeline made again for the formats of the targets it draws into");
                 p.handle
             }
             Err(e) => {
@@ -392,7 +531,7 @@ impl MetalPipeline {
                 self.handle
             }
         };
-        made.insert(want, h);
+        made.insert(key, h);
         h
     }
 
@@ -475,13 +614,15 @@ impl MetalPipeline {
         }
         // Mesh outputs over Metal's 32 KiB: translated again together with
         // the pixel shader, as the D3D12 path does.
+        let mut linked_ms = None;
         if let Some(ms) = mesh.filter(|_| super::link_mesh_outputs())
             && let Some(bytes) = winmac_shader::emit::mesh_outputs(&ms.translated()?.host.dxil).map(|o| o.bytes())
             && bytes > super::link_mesh_over()
-            && let Some((ms, ps)) = super::translate_linked(ms, find("pixel").map(Arc::as_ref))
+            && let Some((ms_linked, ps_linked)) = super::translate_linked(ms, find("pixel").map(Arc::as_ref))
         {
-            stages = vec![(ms, Visibility::Mesh)];
-            stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
+            linked_ms = Some(ms.clone());
+            stages = vec![(ms_linked, Visibility::Mesh)];
+            stages.extend(ps_linked.map(|ps| (ps, Visibility::Pixel)));
         }
         // `WINMAC_SHADER_REPLACE`: a named program's stage takes its replacement's
         // code, and the interface it binds through, in the translation's place: the layout, the
@@ -647,6 +788,13 @@ impl MetalPipeline {
             let _ = (depth_args, depth_used);
             0
         };
+        let ps_shader = find("pixel").cloned();
+        let ps_root_sig = layout.root.for_stage(Visibility::Pixel).serialize();
+        let ms_root_sig = if linked_ms.is_some() {
+            layout.root.for_stage(Visibility::Mesh).serialize()
+        } else {
+            Vec::new()
+        };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
@@ -661,14 +809,18 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
-            variant_src: Some(VariantSource {
+            variant_src: Some(Arc::new(VariantSource {
                 containers: containers.clone(),
                 glass: glass.clone(),
+                ps: ps_shader,
+                ps_root_sig,
+                linked_ms,
+                ms_root_sig,
                 geometry: geometry_bytes,
                 mesh: is_mesh,
                 targets,
                 inputs: inputs.clone(),
-            }),
+            })),
             variants: Default::default(),
             barrier_after: false,
         }))

@@ -410,6 +410,10 @@ pub(crate) struct Recording {
     viewports: Vec<[f32; 6]>,
     scissors: Vec<[u32; 4]>,
     topology: u32,
+    /// Bitwise inverse of the current 4-bit 2x2 quad sample mask from
+    /// `OMSetSampleMaskX` (method `0x470`); `0` means full `0xF` so
+    /// `Default::default()` and `reset()` start with every pixel enabled.
+    quad_mask_inv: u8,
     blend: [f32; 4],
     stencil: u32,
     index: Option<(u64, u32, u32)>,
@@ -467,6 +471,7 @@ impl Default for Recording {
             viewports: Vec::new(),
             scissors: Vec::new(),
             topology: 0,
+            quad_mask_inv: 0,
             blend: [1.0; 4],
             stencil: 0,
             index: None,
@@ -1589,6 +1594,10 @@ impl Recording {
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+        let quad_mask = 0xF ^ (self.quad_mask_inv & 0xF);
+        if quad_mask == 0 {
+            return None;
+        }
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -1656,7 +1665,7 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let rpipe = p.handle_for(&self.pass_formats);
+        let rpipe = p.handle_for(&self.pass_formats, quad_mask);
         if self.pass_rpipe != Some((rpipe, p.depth)) {
             s.render_pipeline(rpipe, p.depth);
             self.pass_rpipe = Some((rpipe, p.depth));
@@ -2070,6 +2079,11 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 
 extern "system" fn topology(this: This, topology: u32) {
     with_state(this, |r| r.topology = topology);
+}
+
+pub(super) fn set_sample_mask(this: This, mask: u64) {
+    let qmask = winmac_shader::emit::quad_mask_from_u64(mask);
+    with_state(this, |r| r.quad_mask_inv = 0xF ^ (qmask & 0xF));
 }
 
 extern "system" fn viewports(this: This, count: u32, viewports: *const D3D12_VIEWPORT) {

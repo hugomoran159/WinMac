@@ -25,6 +25,23 @@ pub(crate) fn early_depth(wine: bool) -> bool {
     })
 }
 
+/// Whether `OMSetSampleMaskX` (method `0x470`) applies its 2x2 quad pixel
+/// mask on native Metal via per-mask pixel-shader discard pipeline variants
+/// (early depth-stencil disabled on non-full-mask draws). Off by default
+/// (`WINMAC_SAMPLE_MASK_X=1`).
+pub(crate) fn sample_mask_x() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_SAMPLE_MASK_X").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_SAMPLE_MASK_X=1: non-full 0x470 quad sample masks use 2x2 pixel-discard pipeline variants without early-Z"
+            );
+        }
+        on
+    })
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`winmac_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default

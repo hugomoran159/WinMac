@@ -176,6 +176,7 @@ const EARLY: Mac = Mac {
     fast_legacy_mul: false,
     dxil_fast_math: false,
     reflection_limit: None,
+    quad_mask: None,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,
@@ -362,6 +363,7 @@ const WRITERS: Mac = Mac {
     fast_legacy_mul: false,
     dxil_fast_math: false,
     reflection_limit: None,
+    quad_mask: None,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,
@@ -777,5 +779,47 @@ fn many_lanes_in_random_order_leave_the_maximum() {
                 lanes_n = lanes.len()
             );
         }
+    }
+}
+
+#[test]
+fn quad_mask_from_u64_maps_console_0x470_pairs() {
+    use super::quad_mask_from_u64;
+    assert_eq!(quad_mask_from_u64(u64::MAX), 0b1111);
+    assert_eq!(quad_mask_from_u64(0), 0b0000);
+    // 50/50 complementary checkerboards.
+    assert_eq!(quad_mask_from_u64(0xffff_0000_0000_ffff), 0b1001);
+    assert_eq!(quad_mask_from_u64(0x0000_ffff_ffff_0000), 0b0110);
+    assert_eq!(
+        quad_mask_from_u64(0xffff_0000_0000_ffff) ^ quad_mask_from_u64(0x0000_ffff_ffff_0000),
+        0b1111
+    );
+    // 25/75 complementary pairs.
+    for (a, b, bit) in [
+        (0x0000_0000_0000_ffffu64, 0xffff_ffff_ffff_0000u64, 0),
+        (0x0000_0000_ffff_0000, 0xffff_ffff_0000_ffff, 1),
+        (0x0000_ffff_0000_0000, 0xffff_0000_ffff_ffff, 2),
+        (0xffff_0000_0000_0000, 0x0000_ffff_ffff_ffff, 3),
+    ] {
+        assert_eq!(quad_mask_from_u64(a), 1 << bit);
+        assert_eq!(quad_mask_from_u64(b), 0b1111 ^ (1 << bit));
+    }
+}
+
+#[test]
+fn quad_mask_ps_builds_valid_dxil_container_without_early_depth() {
+    use crate::dxbc::{Container, FourCC};
+    for qmask in [0b0001u8, 0b1001, 0b0110, 0b1110, 0b0000] {
+        let bytes = super::quad_mask_ps(qmask);
+        let c = Container::parse(&bytes).expect("valid DXBC container");
+        assert!(c.part(FourCC::DXIL).is_some(), "has DXIL part for mask {qmask:#x}");
+        let isg = c.part(FourCC::ISG1).expect("has ISG1");
+        if qmask != 0 {
+            let elems = super::signature(isg.data).expect("valid ISG1");
+            assert!(elems.iter().any(|e| e.kind == 3), "declares SV_Position for mask {qmask:#x}");
+        }
+        let sfi = c.part(FourCC::SFI0).expect("has SFI0");
+        let flags = u64::from_le_bytes(sfi.data[..8].try_into().unwrap());
+        assert_eq!(flags & 0x2000, 0, "early depth-stencil must be off for mask {qmask:#x}");
     }
 }

@@ -1722,6 +1722,10 @@ extern "system" fn depth_order(this: This, first: u64, second: u64) {
 /// and masks that leave samples out counted with `WINMAC_SYNC_CENSUS=1`.
 #[inline(never)]
 extern "system" fn sample_mask_x(this: This, mask: u64) {
+    #[cfg(windows)]
+    if crate::metal::on() && crate::mac_switches::sample_mask_x() {
+        metal::set_sample_mask(this, mask);
+    }
     if crate::mask_count::on() {
         crate::mask_count::mask(this, mask);
     }

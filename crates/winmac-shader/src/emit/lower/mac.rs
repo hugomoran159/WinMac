@@ -293,6 +293,9 @@ pub(crate) struct Mac {
     /// on floating-point DXIL binary ops (`emit::Options::dxil_fast_math`, `WINMAC_DXIL_FAST_MATH=1`).
     pub dxil_fast_math: bool,
     pub reflection_limit: Option<u32>,
+    /// Per-draw 2x2 quad pixel mask from `OMSetSampleMaskX` (method `0x470`,
+    /// `emit::Options::quad_mask`): bits 0..4 correspond to `((y & 1) << 1) | (x & 1)`.
+    pub quad_mask: Option<u8>,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
     /// (`emit::Options::no_read_marks`; the module notes, "Read marks").
@@ -425,12 +428,84 @@ impl Lower<'_> {
             && self.s.pixel
             && early_depth(db_shader_control, input_addr, &self.s.outputs)
             // A discard that stands in for the clipper must come before
-            // the depth write (`Lower::soft_clip`).
+            // the depth write (`Lower::soft_clip`), and so must a per-draw
+            // 2x2 quad sample mask (`Lower::sample_mask_quad`).
             && !self.s.inputs.iter().any(|e| e.kind == 0 && e.name == super::mesh::CLIP_NAME)
+            && self.x.mac.quad_mask.is_none_or(|m| m >= 0xF)
         {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
     }
+
+    /// Pixel: discards pixels masked out by `OMSetSampleMaskX` (method `0x470`,
+    /// `WINMAC_SAMPLE_MASK_X=1`), where bit `((y & 1) << 1) | (x & 1)` of
+    /// `quad_mask` selects whether that pixel in the 2x2 quad is kept.
+    pub(super) fn sample_mask_quad(&mut self) {
+        if !self.s.pixel {
+            return;
+        }
+        let Some(qmask) = self.x.mac.quad_mask.filter(|&m| m < 0xF) else {
+            return;
+        };
+        emit_quad_mask_discard(&mut self.s, qmask);
+    }
+}
+
+/// Emits a 2x2 screen-space pixel discard at `s.entry` for a 4-bit `quad_mask`
+/// (`bit = ((y & 1) << 1) | (x & 1)`), adding `SV_Position` to `s.inputs` if
+/// not already present.
+pub(crate) fn emit_quad_mask_discard(s: &mut Shader, qmask: u8) {
+    let e = s.entry;
+    let void = s.t.void;
+    let qmask = qmask & 0xF;
+    if qmask == 0xF {
+        return;
+    }
+    if qmask == 0 {
+        let zero = s.m.i32(0);
+        let kill = s.m.cmp(e, pred::EQ, zero, zero);
+        s.op(e, "discard", Attr::NoUnwind, void, 82, &[kill]);
+        return;
+    }
+    let pos_id = match s.inputs.iter().position(|el| el.kind == 3 && el.cols >= 2) {
+        Some(id) => id,
+        None => {
+            let row = s.inputs.iter().filter_map(|el| el.row).max().map_or(0, |r| r + 1);
+            let id = s.inputs.len();
+            s.inputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0b11,
+                half: false,
+            });
+            id
+        }
+    };
+    s.inputs[pos_id].usage |= 0b11;
+    let (f32t, i32t) = (s.t.f32, s.t.i32);
+    let (zero, one) = (s.m.i32(0), s.m.i32(1));
+    let pos_arg = s.m.i32(pos_id as u32);
+    let (c0, c1) = (s.m.i8(0), s.m.i8(1));
+    let mask_val = s.m.i32(u32::from(qmask));
+    let undef = s.m.undef(i32t);
+    let fx = s.op(e, "loadInput.f32", Attr::ReadNone, f32t, 4, &[pos_arg, zero, c0, undef]);
+    let fy = s.op(e, "loadInput.f32", Attr::ReadNone, f32t, 4, &[pos_arg, zero, c1, undef]);
+    let ix = s.m.cast(e, Cast::FpToUi, fx, i32t);
+    let iy = s.m.cast(e, Cast::FpToUi, fy, i32t);
+    let x1 = s.m.bin(e, Bin::And, ix, one);
+    let y1 = s.m.bin(e, Bin::And, iy, one);
+    let y2 = s.m.bin(e, Bin::Shl, y1, one);
+    let bit = s.m.bin(e, Bin::Or, y2, x1);
+    let shifted = s.m.bin(e, Bin::LShr, mask_val, bit);
+    let kept = s.m.bin(e, Bin::And, shifted, one);
+    let kill = s.m.cmp(e, pred::EQ, kept, zero);
+    s.op(e, "discard", Attr::NoUnwind, void, 82, &[kill]);
 }
 
 impl Lower<'_> {

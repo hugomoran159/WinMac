@@ -41,6 +41,7 @@ mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
+pub(crate) use mac::emit_quad_mask_discard;
 mod mesh;
 mod quad_swap;
 mod thread_counts;
@@ -1869,6 +1870,7 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.soft_clip();
+        self.sample_mask_quad();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;

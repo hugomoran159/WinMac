@@ -325,6 +325,29 @@ mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
+
+/// Collapses a 64-bit `OMSetSampleMaskX` (method `0x470`) quad sample mask
+/// (16 bits per pixel of a 2x2 quad) into a 4-bit mask where bit
+/// `((y & 1) << 1) | (x & 1)` is set when that pixel has any enabled sample.
+pub fn quad_mask_from_u64(mask: u64) -> u8 {
+    let mut bits = 0u8;
+    for i in 0..4 {
+        if (mask >> (16 * i)) & 0xffff != 0 {
+            bits |= 1 << i;
+        }
+    }
+    bits
+}
+
+/// A minimal depth-only DXIL pixel shader that discards pixels masked out by
+/// the 4-bit `quad_mask` (`OMSetSampleMaskX`, method `0x470`), with no colour
+/// outputs and without early depth-stencil.
+pub fn quad_mask_ps(quad_mask: u8) -> Vec<u8> {
+    let mut s = shader::Shader::new(true);
+    lower::emit_quad_mask_discard(&mut s, quad_mask);
+    s.m.terminate(s.entry, bitcode::Term::Ret);
+    s.finish()
+}
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(test)]
@@ -1071,6 +1094,12 @@ pub struct Options {
     /// the shader cache keys on it. Mac.
     pub dxil_fast_math: bool,
     pub reflection_limit: Option<u32>,
+    /// Per-draw 2x2 quad pixel mask from `OMSetSampleMaskX` (method `0x470`,
+    /// `WINMAC_SAMPLE_MASK_X=1`): low 4 bits select which pixels of a 2x2 quad
+    /// (`bit = ((y & 1) << 1) | (x & 1)`) are kept; discarded pixels are
+    /// killed at pixel-shader entry and early depth-stencil is disabled.
+    /// `None` (default) keeps every pixel. The shader cache keys on it.
+    pub quad_mask: Option<u8>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
     /// texture views a program takes from the heap reads, so views left
@@ -1748,6 +1777,7 @@ fn emit_form_with(
             fast_legacy_mul: options.fast_legacy_mul,
             dxil_fast_math: options.dxil_fast_math,
             reflection_limit: options.reflection_limit,
+            quad_mask: options.quad_mask,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
