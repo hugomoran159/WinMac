@@ -79,7 +79,7 @@ pub(crate) struct MetalPipeline {
     variant_src: Option<Arc<VariantSource>>,
     /// Pipelines made for other target formats or non-full `0x470` quad masks ([`MetalPipeline::handle_for`]).
     /// A value of `0` marks an async `0x470` variant currently compiling on a background worker.
-    variants: Arc<std::sync::Mutex<std::collections::HashMap<([u64; 8], u8), Handle>>>,
+    variants: Arc<Variants>,
     /// Emit a compute memory barrier immediately after dispatching this pipeline
     /// (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`, default off).
     pub(crate) barrier_after: bool,
@@ -106,8 +106,8 @@ struct VariantSource {
 }
 
 /// Builds a `0x470` quad-mask render pipeline variant off the recording thread.
-fn build_quad_mask_variant(src: &VariantSource, colors: [u64; 8], quad_mask: u8, fallback: Handle) -> Handle {
-    let Some(m) = crate::metal::metal() else { return fallback };
+fn build_quad_mask_variant(src: &VariantSource, colors: [u64; 8], quad_mask: u8) -> Option<Handle> {
+    let m = crate::metal::metal()?;
     let (linked_ms_bytes, masked_ps_bytes) = if let Some(ms) = &src.linked_ms {
         let mut options = src
             .ps
@@ -163,7 +163,7 @@ fn build_quad_mask_variant(src: &VariantSource, colors: [u64; 8], quad_mask: u8,
     };
     let Some(ps_bytes) = masked_ps_bytes.as_deref() else {
         tracing::warn!(quad_mask, "metal: 0x470 quad-mask pixel shader variant refused");
-        return fallback;
+        return None;
     };
     let first = match (&src.geometry, linked_ms_bytes.as_deref()) {
         (Some(gs), _) => Program::Geometry { vertex: &src.containers[0], geometry: gs },
@@ -175,18 +175,52 @@ fn build_quad_mask_variant(src: &VariantSource, colors: [u64; 8], quad_mask: u8,
     match m.render_pipeline(first, Some(ps_bytes), &targets, &src.inputs) {
         Ok(p) => {
             tracing::debug!(quad_mask, "metal: a pipeline made for 0x470 quad sample mask");
-            p.handle
+            Some(p.handle)
         }
         Err(e) => {
             tracing::warn!(error = %e, quad_mask, "metal: a pipeline variant refused");
-            fallback
+            None
         }
+    }
+}
+
+type Variants = std::sync::Mutex<std::collections::HashMap<([u64; 8], u8), Handle>>;
+
+// A worker holds the table alive, but the pipeline may already have drained it.
+// Only a still-pending slot can take ownership of the newly made handle.
+fn finish_mask_variant(
+    variants: &Variants,
+    key: ([u64; 8], u8),
+    made: Option<Handle>,
+    fallback: Handle,
+) -> Option<Handle> {
+    let mut table = variants.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = table.get_mut(&key) {
+        *slot = made.unwrap_or(fallback);
+        None
+    } else {
+        // The old fallback may be gone and its address reused. Only a successful build owns a handle.
+        made
+    }
+}
+
+fn take_variants(variants: &Variants, fallback: Handle) -> Vec<Handle> {
+    let table = std::mem::take(&mut *variants.lock().unwrap_or_else(|e| e.into_inner()));
+    table.into_values().filter(|&h| h != 0 && h != fallback).collect()
+}
+
+fn retire_pipeline_handle(h: Handle) {
+    #[cfg(windows)]
+    crate::metal::memory::bury(h);
+    #[cfg(target_os = "macos")]
+    if let Some(m) = crate::metal::made() {
+        m.release(h);
     }
 }
 
 type QuadMaskJob = (
     Arc<VariantSource>,
-    Arc<std::sync::Mutex<std::collections::HashMap<([u64; 8], u8), Handle>>>,
+    Arc<Variants>,
     [u64; 8],
     u8,
     Handle,
@@ -205,8 +239,11 @@ fn enqueue_quad_mask_variant(job: QuadMaskJob) {
                 .spawn(move || loop {
                     let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok((src, variants, colors, quad_mask, fallback)) = job else { break };
-                    let h = build_quad_mask_variant(&src, colors, quad_mask, fallback);
-                    variants.lock().unwrap_or_else(|e| e.into_inner()).insert((colors, quad_mask), h);
+                    let h = build_quad_mask_variant(&src, colors, quad_mask);
+                    let orphan = finish_mask_variant(&variants, (colors, quad_mask), h, fallback);
+                    if let Some(orphan) = orphan {
+                        retire_pipeline_handle(orphan);
+                    }
                 });
         }
         std::sync::Mutex::new(tx)
@@ -277,19 +314,10 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        let made: Vec<Handle> = self
-            .variants
-            .lock()
-            .map(|v| v.values().copied().filter(|&h| h != 0 && h != self.handle).collect())
-            .unwrap_or_default();
+        let made = take_variants(&self.variants, self.handle);
         for h in [self.handle, self.depth].into_iter().chain(made) {
             if h != 0 {
-                #[cfg(windows)]
-                crate::metal::memory::bury(h);
-                #[cfg(target_os = "macos")]
-                if let Some(m) = crate::metal::made() {
-                    m.release(h);
-                }
+                retire_pipeline_handle(h);
             }
         }
     }
@@ -876,6 +904,30 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_variant_finished_after_drop_goes_back_to_the_worker() {
+        let variants = Variants::default();
+        let key = ([7; 8], 3);
+        variants.lock().unwrap().insert(key, 0);
+        assert!(take_variants(&variants, 10).is_empty());
+        assert_eq!(finish_mask_variant(&variants, key, Some(11), 10), Some(11));
+        assert_eq!(finish_mask_variant(&variants, key, None, 10), None);
+        assert_eq!(finish_mask_variant(&variants, key, Some(10), 10), Some(10));
+        assert!(variants.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mask_variant_finished_before_drop_is_released_once_by_the_pipeline() {
+        let variants = Variants::default();
+        let key = ([7; 8], 3);
+        let other = ([7; 8], 5);
+        variants.lock().unwrap().extend([(key, 0), (other, 0)]);
+        assert_eq!(finish_mask_variant(&variants, key, Some(11), 10), None);
+        assert_eq!(finish_mask_variant(&variants, other, None, 10), None);
+        assert_eq!(take_variants(&variants, 10), vec![11]);
+        assert!(take_variants(&variants, 10).is_empty());
+    }
 
     #[test]
     fn static_glass_requires_the_exact_pair_and_state() {
